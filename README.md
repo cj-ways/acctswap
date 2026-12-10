@@ -68,17 +68,18 @@ The whole run also holds sw's own lock, so tabs that hit a limit together switch
 
 The usage endpoint rounds to whole percents, and an account that reads 100% can still answer for a while. Two accounts can both read "weekly 100%, critical" while only one of them is refused. So a reading only ranks accounts; it never makes sw call an account used up.
 
-1. The hook (`sw hook install`) runs `sw active --from-hook` when Claude refuses a request on a rate limit. That refusal is the signal: sw skips the active account until the first of its windows that reads full resets (30 minutes when none reads full, for example a limit on one model), and switches to the best account it has not seen refused, even one that reads 100%.
-2. sw never switches to an account it has seen refused, so it cannot bounce between two accounts that are both turned away. When every account was refused, it stays and says which one frees up first.
-3. A refusal reported within two minutes of a switch belongs to the account just left, when that account reads full or its usage is unknown: a request sent before the switch came back refused after it. sw marks that account and stays. When the account just left still has room, the refusal is the active account's, as in rule 1.
-4. `sw active` by hand, without a refusal, moves off an account that reads full only to an account with room; `sw <name>` always switches.
+1. The hook (`sw hook install`) runs `sw active --from-hook` when Claude refuses a request on a rate limit. That refusal is the signal: sw skips the active account until the first of its windows that reads full resets (30 minutes when none reads full), and switches to the best account it has not seen refused, even one that reads 100%.
+2. A limit on one model only is not a refusal of the account. When the usage endpoint's `limits` list shows a limit that names a model (such as Fable's weekly share) as the only one blocking, and the 5-hour and weekly windows have room, sw stays and marks nothing: other models still answer, and the refused session offers its own choices (another model, a wait, a reset). This needs a live reading; without one, rule 1 applies.
+3. sw never switches to an account it has seen refused, so it cannot bounce between two accounts that are both turned away. When every account was refused, it stays and says which one frees up first.
+4. A refusal reported within two minutes of a switch belongs to the account just left, when that account reads full or its usage is unknown: a request sent before the switch came back refused after it. sw marks that account and stays. When the account just left still has room, the refusal is the active account's, as in rules 1 and 2.
+5. `sw active` by hand, without a refusal, moves off an account that reads full only to an account with room; `sw <name>` always switches.
 
 ## What is verified
 
 | Check | What it covers | Where |
 |---|---|---|
 | Model checking (TLA+ / TLC) | The protocol against a second sw run, token renewals and `/login`, in every interleaving; and that removing any one protection breaks it | `spec/`, `spec/check.sh` |
-| Proofs (Kani) | For every input within bounds: the account choice never leaves an account with room that was not refused; never picks a refused account and always picks the best-ranked one; leaves a refused account whenever another was not refused; says "every account was refused" only when true; a refusal always ends in the future, at a full window's reset or after the fallback. Timestamp parsing never panics; dates and timestamps round-trip exactly | `#[cfg(kani)]` in `crates/acctswap-core` |
+| Proofs (Kani) | For every input within bounds: the account choice never leaves an account with room that was not refused; never picks a refused account and always picks the best-ranked one; leaves a refused account whenever another was not refused; says "every account was refused" only when true; puts a refusal down to one model only just when the account has room; a refusal always ends in the future, at a full window's reset or after the fallback. Timestamp parsing never panics; dates and timestamps round-trip exactly | `#[cfg(kani)]` in `crates/acctswap-core` |
 | Tests | 100% of lines, functions and branches of the core, including every port failing on every call | `cargo llvm-cov -p acctswap-core` |
 | Mutation testing | Bugs planted in the core are caught by the tests | `cargo mutants -p acctswap-core` |
 | Lints | Clippy pedantic, no `unsafe`, no `unwrap` outside tests | `Cargo.toml` `[workspace.lints]` |

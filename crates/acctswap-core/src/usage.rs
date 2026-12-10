@@ -1,4 +1,5 @@
-//! Usage windows (5-hour and weekly) and the rule for "does this account have room left".
+//! Usage windows (5-hour and weekly), whether only a limit on one model blocks, and the rule
+//! for "does this account have room left".
 
 use serde_json::{Value, json};
 
@@ -27,6 +28,9 @@ pub struct Usage {
     pub five_hour: Window,
     /// The weekly window.
     pub seven_day: Window,
+    /// A limit on one model blocks (such as Fable's weekly share), and no limit on the whole
+    /// account does. False when the endpoint sends no `limits` list.
+    pub model_limit_only: bool,
 }
 
 impl Window {
@@ -75,6 +79,7 @@ impl Usage {
             at: now,
             five_hour: Window::from_json(&json["five_hour"], "utilization"),
             seven_day: Window::from_json(&json["seven_day"], "utilization"),
+            model_limit_only: model_limit_only(&json["limits"]),
         }
     }
 
@@ -95,13 +100,15 @@ impl Usage {
                 .map_or(0, |a| a as i64),
             five_hour: Window::from_json(&v["five_hour"], "pct"),
             seven_day: Window::from_json(&v["seven_day"], "pct"),
+            model_limit_only: v["model_limit_only"].as_bool().unwrap_or(false),
         })
     }
 
     /// The JSON stored inside a saved login.
     #[must_use]
     pub fn to_saved(&self) -> Value {
-        json!({"at": self.at, "five_hour": self.five_hour.to_json(), "seven_day": self.seven_day.to_json()})
+        json!({"at": self.at, "five_hour": self.five_hour.to_json(), "seven_day": self.seven_day.to_json(),
+               "model_limit_only": self.model_limit_only})
     }
 
     /// True when neither window reads full at `now`.
@@ -121,6 +128,23 @@ impl Usage {
     }
 }
 
+/// Reads the endpoint's `limits` list (`[{"kind": "weekly_scoped", "is_active": true, "scope":
+/// {"model": {"display_name": "Fable"}}}, …]`): true when an active limit names a model and no
+/// active limit is without one.
+fn model_limit_only(limits: &Value) -> bool {
+    let Some(limits) = limits.as_array() else {
+        return false;
+    };
+    let mut model = false;
+    for limit in limits.iter().filter(|l| l["is_active"] == true) {
+        if limit["scope"]["model"].is_null() {
+            return false;
+        }
+        model = true;
+    }
+    model
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,6 +162,33 @@ mod tests {
         assert_eq!((u.five_hour.pct, u.seven_day.pct), (36.0, 96.0));
         assert_eq!(u.five_hour.reset, Some(1_791_559_800));
         assert!(u.has_room(NOW));
+        assert!(!u.model_limit_only, "no limits list: no limit on one model");
+    }
+
+    #[test]
+    fn reads_a_limit_on_one_model_only() {
+        // The shape seen on 2026-12-10: the week at 75%, Fable's share of it used up.
+        let all = |active: bool| json!({"kind": "weekly_all", "is_active": active, "scope": null});
+        let fable = |active: bool| {
+            json!({"kind": "weekly_scoped", "is_active": active,
+                   "scope": {"model": {"id": null, "display_name": "Fable"}, "surface": null}})
+        };
+        let reads =
+            |limits: Value| Usage::from_api(&json!({"limits": limits}), NOW).model_limit_only;
+        assert!(reads(json!([all(false), fable(true)])));
+        assert!(
+            !reads(json!([all(true), fable(true)])),
+            "the whole account blocks too"
+        );
+        assert!(!reads(json!([fable(true), all(true)])), "in any order");
+        assert!(!reads(json!([all(false), fable(false)])), "nothing blocks");
+        assert!(!reads(json!([])));
+        assert!(!reads(json!("not a list")));
+        let surface = json!({"kind": "weekly_scoped", "is_active": true, "scope": {"model": null, "surface": "cowork"}});
+        assert!(
+            !reads(json!([surface, fable(true)])),
+            "a limit without a model counts as one on the whole account"
+        );
     }
 
     #[test]
@@ -150,6 +201,7 @@ mod tests {
             at: NOW,
             five_hour: Window::default(),
             seven_day: week,
+            model_limit_only: false,
         };
         assert!(!u.has_room(NOW));
         assert!(u.has_room(1_791_691_200));
@@ -160,6 +212,7 @@ mod tests {
                 reset: None,
             },
             seven_day: Window::default(),
+            model_limit_only: false,
         };
         assert!(!five.has_room(NOW), "no reset known: stays full");
     }
@@ -227,6 +280,12 @@ mod tests {
             (1_791_550_000, 97.0, Some(1_791_559_800))
         );
         assert_eq!(Usage::from_saved(&u.to_saved()), Some(u));
+        assert!(!u.model_limit_only, "an older saved reading has none");
+        let model = Usage {
+            model_limit_only: true,
+            ..u
+        };
+        assert_eq!(Usage::from_saved(&model.to_saved()), Some(model));
         assert_eq!(Usage::from_saved(&Value::Null), None);
     }
 
@@ -242,6 +301,7 @@ mod tests {
                 pct: 96.0,
                 reset: None,
             },
+            model_limit_only: false,
         };
         assert_eq!(u.describe(NOW), "5h 36% (resets in 1h 00m), week 96%");
     }

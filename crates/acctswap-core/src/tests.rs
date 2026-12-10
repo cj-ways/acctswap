@@ -168,6 +168,18 @@ fn api_early_week(five: f64, week: f64) -> Value {
            "seven_day": {"utilization": week, "resets_at": "2026-10-10T15:00:00+00:00"}})
 }
 
+/// Like `api`, with a limit on one model blocking and none on the whole account: the shape seen
+/// on 2026-12-10 (week 75%, Fable's weekly share used up).
+fn api_model_limit(five: f64, week: f64) -> Value {
+    let mut v = api(five, week);
+    v["limits"] = json!([
+        {"kind": "weekly_all", "is_active": false, "scope": null},
+        {"kind": "weekly_scoped", "is_active": true,
+         "scope": {"model": {"id": null, "display_name": "Fable"}, "surface": null}}
+    ]);
+    v
+}
+
 impl Fake {
     /// Signed in as `email` with `token`; MCP logins sit next to the Claude login.
     fn signed_in(email: &str, token: &str) -> Fake {
@@ -1004,6 +1016,110 @@ fn all_refused_names_the_account_that_frees_first() {
         Some(WEEK_RESET),
         "the refusal is kept"
     );
+}
+
+#[test]
+fn a_limit_on_one_model_switches_nothing_and_marks_nothing() {
+    // The case seen on 2026-12-09 and 2026-12-10: a Fable refusal moved every session although
+    // the week had room, and the 30-minute mark then blocked a real switch.
+    let f = Fake::signed_in("me@corp.example", "t-work");
+    f.usage("t-work", api_model_limit(0.0, 75.0));
+    f.add_saved("me@home.example", "t-me", LATER_MS, None);
+    f.usage("t-me", api(0.0, 20.0));
+    let out = f.sw().active(true).unwrap();
+    assert!(
+        matches!(&out, ActiveOutcome::ModelLimit { email, reading }
+            if email == "me@corp.example" && reading.live),
+        "{out:?}"
+    );
+    assert_eq!(f.active_token(), "t-work", "corp stays");
+    let corp = f.saved_copy("me@corp.example");
+    assert_eq!(corp.limited_until, None, "not counted as refused");
+    assert!(corp.usage.is_some_and(|u| u.model_limit_only));
+    // Later the whole account is refused: sw still switches.
+    f.usage("t-work", api(0.0, 100.0));
+    assert!(matches!(
+        f.sw_at(NOW + 60).active(true).unwrap(),
+        ActiveOutcome::Switched { .. }
+    ));
+    assert_eq!(f.active_token(), "t-me");
+}
+
+#[test]
+fn a_model_limit_next_to_a_limit_on_the_whole_account_still_switches() {
+    let f = Fake::signed_in("me@corp.example", "t-work");
+    let mut both = api_model_limit(0.0, 75.0);
+    both["limits"][0]["is_active"] = json!(true);
+    f.usage("t-work", both);
+    f.add_saved("me@home.example", "t-me", LATER_MS, None);
+    f.usage("t-me", api(0.0, 20.0));
+    assert!(matches!(
+        f.sw().active(true).unwrap(),
+        ActiveOutcome::Switched { .. }
+    ));
+}
+
+#[test]
+fn a_model_limit_on_an_account_that_reads_full_still_switches() {
+    let f = Fake::signed_in("me@corp.example", "t-work");
+    f.usage("t-work", api_model_limit(0.0, 100.0));
+    f.add_saved("me@home.example", "t-me", LATER_MS, None);
+    f.usage("t-me", api(0.0, 20.0));
+    assert!(matches!(
+        f.sw().active(true).unwrap(),
+        ActiveOutcome::Switched { .. }
+    ));
+}
+
+#[test]
+fn a_model_limit_known_only_from_a_saved_reading_still_switches() {
+    // The access token runs out within a minute, so there is no live reading: the saved one
+    // may be old, and the refusal counts as in rule 1.
+    let f = Fake::signed_in("me@corp.example", "t-work");
+    *f.active.borrow_mut() =
+        Some(json!({"claudeAiOauth": oauth("t-work", (NOW + 30) * 1000)}).to_string());
+    f.add_saved(
+        "me@corp.example",
+        "t-work",
+        LATER_MS,
+        Some(
+            json!({"at": NOW, "five_hour": {"pct": 0.0, "resets_at": null},
+                    "seven_day": {"pct": 75.0, "resets_at": null}, "model_limit_only": true}),
+        ),
+    );
+    f.usage("t-work", api_model_limit(0.0, 75.0));
+    f.add_saved("me@home.example", "t-me", LATER_MS, None);
+    f.usage("t-me", api(0.0, 20.0));
+    assert!(matches!(
+        f.sw().active(true).unwrap(),
+        ActiveOutcome::Switched { .. }
+    ));
+}
+
+#[test]
+fn a_model_limit_without_a_refusal_is_a_plain_stay() {
+    let f = Fake::signed_in("me@corp.example", "t-work");
+    f.usage("t-work", api_model_limit(0.0, 75.0));
+    f.add_saved("me@home.example", "t-me", LATER_MS, None);
+    f.usage("t-me", api(0.0, 20.0));
+    assert!(matches!(
+        f.sw().active(false).unwrap(),
+        ActiveOutcome::Stayed { .. }
+    ));
+}
+
+#[test]
+fn a_model_limit_that_cannot_be_saved_is_an_error() {
+    let f = Fake::signed_in("me@corp.example", "t-work");
+    f.usage("t-work", api_model_limit(0.0, 75.0));
+    f.add_saved("me@home.example", "t-me", LATER_MS, None);
+    f.usage("t-me", api(0.0, 20.0));
+    f.failing.borrow_mut().push("write_saved");
+    assert_eq!(
+        f.sw().active(true).unwrap_err(),
+        SwError::Port("write_saved failed".into())
+    );
+    assert_eq!(f.active_token(), "t-work");
 }
 
 #[test]

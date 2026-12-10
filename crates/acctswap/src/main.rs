@@ -35,7 +35,8 @@ run /remote-control in tabs that talk to other machines. Inside a session: `! sw
 
 Usage readings are rounded, and an account that reads 100% can still answer. So sw treats an
 account as used up only after Claude refused a request to it (the hook reports that), and then
-skips it until its full window resets.";
+skips it until its full window resets. A refusal on one model only (such as Fable's weekly
+share), while the account still has room, switches nothing: that session picks another model.";
 
 fn now() -> i64 {
     SystemTime::now()
@@ -175,6 +176,12 @@ fn active_cmd(sw: &Switcher<'_>, paths: &Paths, from_hook: bool) -> Result<Strin
                 describe(&to_reading, sw.now)
             )
         }
+        ActiveOutcome::ModelLimit { email, reading } => format!(
+            "{} hit a limit on one model only and still has room ({}); staying.\n\
+             The refused session can pick another model with /model.",
+            sw.name_of(&email),
+            describe(&reading, sw.now)
+        ),
         ActiveOutcome::LateReport { email, left } => format!(
             "this refusal came in right after sw left {left}, so it belongs to {left}; staying on {}",
             sw.name_of(&email),

@@ -75,6 +75,17 @@ pub fn limit_ends(usage: Option<Usage>, now: i64) -> i64 {
     }
 }
 
+/// True when a refusal came from a limit on one model only (such as Fable's weekly share) while
+/// the account still has room: other models still answer, so sw does not count the account as
+/// refused. The session that was refused offers its own choices: another model, a wait, a reset.
+#[must_use]
+pub fn only_a_model_limit(usage: Option<Usage>, now: i64) -> bool {
+    match usage {
+        Some(u) => u.model_limit_only && u.has_room(now),
+        None => false,
+    }
+}
+
 /// Stay while the active account was not refused and has room (or its usage is unknown).
 /// When it was refused, take the best-ranked account that was not (the first one on a tie), or
 /// report that none is left. When it only reads full, move only to an account with room.
@@ -117,6 +128,7 @@ mod tests {
                 pct: week,
                 reset: Some(NOW + 99),
             },
+            model_limit_only: false,
         }
     }
 
@@ -253,6 +265,22 @@ mod tests {
     }
 
     #[test]
+    fn a_limit_on_one_model_counts_only_while_the_account_has_room() {
+        let model = |five: f64, week: f64| Usage {
+            model_limit_only: true,
+            ..u(five, week)
+        };
+        assert!(only_a_model_limit(Some(model(0.0, 75.0)), NOW));
+        assert!(
+            !only_a_model_limit(Some(model(0.0, 100.0)), NOW),
+            "the week reads full: the whole account is out"
+        );
+        assert!(!only_a_model_limit(Some(model(100.0, 10.0)), NOW));
+        assert!(!only_a_model_limit(Some(u(0.0, 75.0)), NOW));
+        assert!(!only_a_model_limit(None, NOW), "unknown: a plain refusal");
+    }
+
+    #[test]
     fn a_refusal_lasts_until_the_first_full_window_resets() {
         // Weekly full: until the weekly reset.
         assert_eq!(limit_ends(Some(u(0.0, 100.0)), NOW), NOW + 99);
@@ -287,6 +315,7 @@ mod proofs {
             at: kani::any(),
             five_hour: any_window(),
             seven_day: any_window(),
+            model_limit_only: kani::any(),
         }
     }
 
@@ -358,6 +387,17 @@ mod proofs {
             for c in &others {
                 assert!(c.is_limited(now));
             }
+        }
+    }
+
+    /// A refusal is put down to one model only while the account has room; an account that
+    /// reads full, or whose usage is unknown, is always counted as refused.
+    #[kani::proof]
+    fn a_model_limit_is_only_read_on_an_account_with_room() {
+        let now: i64 = kani::any();
+        let usage = if kani::any() { Some(any_usage()) } else { None };
+        if only_a_model_limit(usage, now) {
+            assert!(usage.is_some_and(|u| u.has_room(now)));
         }
     }
 

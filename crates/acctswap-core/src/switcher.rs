@@ -17,7 +17,7 @@ use std::fmt;
 
 use serde_json::{Value, json};
 
-use crate::decision::{Candidate, Decision, choose, limit_ends};
+use crate::decision::{Candidate, Decision, choose, limit_ends, only_a_model_limit};
 use crate::login::{
     OAUTH_KEY, access_expires, active_email, apply_profile, merge_oauth, refresh_days_left,
 };
@@ -206,6 +206,14 @@ pub enum ActiveOutcome {
         to: String,
         /// Its usage.
         to_reading: Reading,
+    },
+    /// The refusal came from a limit on one model only (such as Fable's weekly share), and the
+    /// active account still has room for other models: it stays and is not counted as refused.
+    ModelLimit {
+        /// The active account.
+        email: String,
+        /// Its usage, read live.
+        reading: Reading,
     },
     /// A refusal came in right after sw switched away from `left`: it belongs to `left`, which is
     /// skipped from now on, and the active account stays.
@@ -538,7 +546,8 @@ impl Switcher<'_> {
     /// `sw active`: see [`choose`] for the rule. `refused` says a request to the active account
     /// was just turned away (the rate-limit hook passes it); sw then skips that account until
     /// [`limit_ends`]. A refusal reported within [`LATE_REPORT_SECS`] of a switch belongs to the
-    /// account switched away from instead, unless that account still has room.
+    /// account switched away from instead, unless that account still has room. A refusal that a
+    /// live reading puts down to one model only ([`only_a_model_limit`]) changes nothing.
     ///
     /// # Errors
     /// [`SwError::NoActiveLogin`], [`SwError::AllLimited`], [`SwError::LoginInProgress`] or
@@ -576,6 +585,13 @@ impl Switcher<'_> {
             return Ok(ActiveOutcome::LateReport {
                 email: snap.email,
                 left: left.clone(),
+            });
+        }
+        if refused && here.live && only_a_model_limit(here.usage, self.now) {
+            self.save(&snap, here.usage, None, None)?;
+            return Ok(ActiveOutcome::ModelLimit {
+                email: snap.email,
+                reading: here,
             });
         }
         let new_limit = refused.then(|| limit_ends(here.usage, self.now));
