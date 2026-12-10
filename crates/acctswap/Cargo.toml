@@ -27,7 +27,7 @@ pkg-fmt = "zip"
 pkg-fmt = "zip"
 
 [dependencies]
-acctswap-core = { path = "../acctswap-core", version = "0.2.3" }
+acctswap-core = { path = "../acctswap-core", version = "0.2.4" }
 serde_json.workspace = true
 
 [lints]
