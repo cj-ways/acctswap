@@ -9,6 +9,12 @@ yanked = "deny"
 allow = ["MIT", "Apache-2.0"]
 confidence-threshold = 0.9
 
+# serde_json's preserve_order brings foldhash since 1.0.157; zlib asks no notice in a program
+# (Saba, 2026-12-10). Only this crate may use it.
+[[licenses.exceptions]]
+allow = ["Zlib"]
+crate = "foldhash"
+
 [bans]
 multiple-versions = "deny"
 wildcards = "deny"
