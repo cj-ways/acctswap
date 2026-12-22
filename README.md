@@ -70,16 +70,16 @@ The usage endpoint rounds to whole percents, and an account that reads 100% can 
 
 1. The hook (`sw hook install`) runs `sw active --from-hook` when Claude refuses a request on a rate limit. That refusal is the signal: sw skips the active account until the first of its windows that reads full resets (30 minutes when none reads full), and switches to the best account it has not seen refused, even one that reads 100%.
 2. A limit on one model only is not a refusal of the account. When the usage endpoint's `limits` list shows a limit that names a model (such as Fable's weekly share) as the only one blocking, and the 5-hour and weekly windows have room, sw stays and marks nothing: other models still answer, and the refused session offers its own choices (another model, a wait, a reset). This needs a live reading; without one, rule 1 applies.
-3. sw never switches to an account it has seen refused, so it cannot bounce between two accounts that are both turned away. When every account was refused, it stays and says which one frees up first.
+3. sw never switches to an account it has seen refused, so it cannot bounce between two accounts that are both turned away. Nor does it switch to one whose saved login has expired. When every other account was refused or has an expired login, it stays and says which one frees up first.
 4. A refusal reported within two minutes of a switch belongs to the account just left, when that account reads full or its usage is unknown: a request sent before the switch came back refused after it. sw marks that account and stays. When the account just left still has room, the refusal is the active account's, as in rules 1 and 2.
-5. `sw active` by hand, without a refusal, moves off an account that reads full only to an account with room; `sw <name>` always switches.
+5. `sw active` by hand, without a refusal, moves off an account that reads full only to an account with room; `sw <name>` always switches, unless the saved login has expired.
 
 ## What is verified
 
 | Check | What it covers | Where |
 |---|---|---|
 | Model checking (TLA+ / TLC) | The protocol against a second sw run, token renewals and `/login`, in every interleaving; and that removing any one protection breaks it | `spec/`, `spec/check.sh` |
-| Proofs (Kani) | For every input within bounds: the account choice never leaves an account with room that was not refused; never picks a refused account and always picks the best-ranked one; leaves a refused account whenever another was not refused; says "every account was refused" only when true; puts a refusal down to one model only just when the account has room; a refusal always ends in the future, at a full window's reset or after the fallback. Timestamp parsing never panics; dates and timestamps round-trip exactly | `#[cfg(kani)]` in `crates/acctswap-core` |
+| Proofs (Kani) | For every input within bounds: the account choice never leaves an account with room that was not refused; never picks a refused account or an expired login, and always picks the best-ranked one; leaves a refused account whenever another can be used; says that no account is left only when true; puts a refusal down to one model only just when the account has room; a refusal always ends in the future, at a full window's reset or after the fallback. Timestamp parsing never panics; dates and timestamps round-trip exactly | `#[cfg(kani)]` in `crates/acctswap-core` |
 | Tests | 100% of lines, functions and branches of the core, including every port failing on every call | `cargo llvm-cov -p acctswap-core` |
 | Mutation testing | Bugs planted in the core are caught by the tests | `cargo mutants -p acctswap-core` |
 | Lints | Clippy pedantic, no `unsafe`, no `unwrap` outside tests | `Cargo.toml` `[workspace.lints]` |
@@ -95,7 +95,8 @@ The usage endpoint rounds to whole percents, and an account that reads 100% can 
 
 - It relies on how Claude Code stores the login today. Anthropic does not document that, so a Claude Code update can change it. If `sw status` starts failing, fall back to `/login`. Fixes are best effort.
 - Offline, sw cannot ask who owns the tokens. If you are offline and run `/login` at the same moment as a switch, the half-written login could be saved under the old email (`spec/` configuration `Offline_Login`). Online, this cannot happen.
-- A saved login renews itself for about 28 days after its last use. An account unused for longer needs one `/login`; `sw status` warns three days ahead.
+- A login ends about 28 days after its `/login`, also when the account is used (Claude Code's docs: "Using Claude Code doesn't extend the login"). Then it needs a new `/login`; `sw status` warns three days ahead. sw never switches to an account whose login has expired, by itself or by hand, because every open session would be logged out.
+- If a crash leaves Claude Code's token-renewal lock behind, sw removes it when it is over 10 minutes old and nothing touched it while sw waited 10 seconds.
 - On macOS, a custom `CLAUDE_CONFIG_DIR` is switched through its own Keychain item, named the way Claude Code names it today (not documented).
 - On macOS, when the Keychain refused a write (for example over SSH), Claude Code saves the login to `.credentials.json` instead. acctswap then stops and says how to move the login back, because it can't tell which of the two Claude Code reads.
 

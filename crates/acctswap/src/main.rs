@@ -38,6 +38,25 @@ account as used up only after Claude refused a request to it (the hook reports t
 skips it until its full window resets. A refusal on one model only (such as Fable's weekly
 share), while the account still has room, switches nothing: that session picks another model.";
 
+/// The first word of every command. None of them can be an account's short name: `sw <name>`
+/// would run the command instead.
+const COMMANDS: [&str; 6] = ["active", "status", "save", "name", "hook", "help"];
+
+/// What is wrong with the arguments, when that shows before anything is read. Without this,
+/// `sw name` would look for an account matching "name" and switch to it.
+fn usage_error(args: &[&str]) -> Option<String> {
+    match args {
+        ["name"] => Some("give the name too: sw name <name>".into()),
+        ["hook"] => Some("say what to do: sw hook install, uninstall or status".into()),
+        [""] => Some("the account name is empty; use: sw <name>".into()),
+        ["name", new] if new.trim().is_empty() => Some("the name is empty".into()),
+        ["name", new] if COMMANDS.contains(new) || new.starts_with('-') => Some(format!(
+            "{new:?} can't be an account name, because sw {new} means something else; pick another"
+        )),
+        _ => None,
+    }
+}
+
 fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -116,10 +135,16 @@ fn adopted_note(sw: &Switcher<'_>, email: Option<&String>) -> String {
 fn status_cmd(sw: &Switcher<'_>, paths: &Paths) -> Result<String, SwError> {
     let s = sw.status()?;
     let mut out = adopted_note(sw, s.adopted.as_ref());
-    for row in &s.rows {
+    let names: Vec<String> = s.rows.iter().map(|r| sw.name_of(&r.email)).collect();
+    let width = names.iter().map(|n| n.chars().count()).max().unwrap_or(0);
+    let width = width.max(8);
+    for (row, name) in s.rows.iter().zip(&names) {
         let warn = match row.refresh_days_left {
+            Some(d) if d <= 0.0 => {
+                "  ! login expired: /login to it in Claude Code, then sw save".to_owned()
+            }
             Some(d) if d < 3.0 => {
-                format!("  ! login expires in {d:.0} days unless used: switch to it once")
+                format!("  ! login ends in {d:.1} days: /login to it before then, then sw save")
             }
             _ => String::new(),
         };
@@ -127,10 +152,9 @@ fn status_cmd(sw: &Switcher<'_>, paths: &Paths) -> Result<String, SwError> {
             format!("  refused: skipped until it frees up {}", until(t, sw.now))
         });
         let mark = if row.active { "*" } else { " " };
-        let name = sw.name_of(&row.email);
         let _ = writeln!(
             out,
-            "{mark} {name:<8} {}{limit}{warn}",
+            "{mark} {name:<width$} {}{limit}{warn}",
             describe(&row.reading, sw.now)
         );
     }
@@ -212,8 +236,11 @@ fn switch_cmd(sw: &Switcher<'_>, hint: Option<&str>) -> Result<String, SwError> 
 }
 
 fn run(args: &[String]) -> Result<String, SwError> {
-    let paths = Paths::detect()?;
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if let Some(e) = usage_error(&args) {
+        return Err(SwError::Port(e));
+    }
+    let paths = Paths::detect()?;
     if let ["hook", action] = args.as_slice() {
         return hook_cmd(&paths, action);
     }
@@ -313,6 +340,25 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
     use acctswap_core::usage::Usage;
+
+    #[test]
+    fn a_command_word_is_never_taken_for_an_account() {
+        for bad in [
+            &["name"][..],
+            &["hook"],
+            &[""],
+            &["name", ""],
+            &["name", " "],
+        ] {
+            assert!(usage_error(bad).is_some(), "{bad:?}");
+        }
+        for word in COMMANDS.into_iter().chain(["--version", "-h"]) {
+            assert!(usage_error(&["name", word]).is_some(), "{word}");
+        }
+        for good in [&[][..], &["work"], &["status"], &["name", "work"]] {
+            assert_eq!(usage_error(good), None, "{good:?}");
+        }
+    }
 
     #[test]
     fn a_saved_reading_says_how_old_it_is() {

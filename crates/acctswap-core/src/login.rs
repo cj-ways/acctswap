@@ -73,6 +73,13 @@ pub fn refresh_days_left(oauth: &Value, now: i64) -> Option<f64> {
     Some(secs as f64 / 86_400.0)
 }
 
+/// True when the refresh token has expired: the login can no longer renew itself, and only a
+/// /login brings the account back. A login that does not say when it expires counts as good.
+#[must_use]
+pub fn login_expired(oauth: &Value, now: i64) -> bool {
+    refresh_days_left(oauth, now).is_some_and(|d| d <= 0.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -125,5 +132,10 @@ mod tests {
         assert_eq!(access_expires(&o), Some(2_000_000_000));
         assert_eq!(refresh_days_left(&o, 1_000_000_000), Some(3.0));
         assert_eq!(refresh_days_left(&json!({}), 0), None);
+        let end = 1_000_000_000 + 86_400 * 3;
+        assert!(!login_expired(&o, end - 1));
+        assert!(login_expired(&o, end), "expired from that second on");
+        assert!(login_expired(&o, end + 1));
+        assert!(!login_expired(&json!({}), end), "no date: counts as good");
     }
 }

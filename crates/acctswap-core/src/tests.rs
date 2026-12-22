@@ -616,7 +616,9 @@ fn errors_explain_themselves() {
         SwError::AllLimited {
             next: "me".into(),
             free_in: "in 3h 05m".into(),
+            expired: vec![],
         },
+        SwError::LoginExpired("me".into()),
         SwError::Port("disk full".into()),
     ];
     for e in all {
@@ -985,6 +987,7 @@ fn a_refused_account_is_never_switched_back_to() {
         SwError::AllLimited {
             next: "home.example".into(),
             free_in: crate::time::until(EARLY_WEEK_RESET, later),
+            expired: vec![],
         },
         "home frees first"
     );
@@ -1008,7 +1011,8 @@ fn all_refused_names_the_account_that_frees_first() {
         f.sw().active(true).unwrap_err(),
         SwError::AllLimited {
             next: "me".into(),
-            free_in: "in 10m".into()
+            free_in: "in 10m".into(),
+            expired: vec![],
         }
     );
     assert_eq!(
@@ -1355,5 +1359,87 @@ fn a_late_refusal_goes_to_the_account_left_when_its_usage_is_unknown() {
     assert_eq!(
         f.saved_copy("me@home.example").limited_until,
         Some(NOW + 30 + crate::decision::LIMIT_FALLBACK_SECS)
+    );
+}
+
+// Saved logins that can no longer renew themselves.
+
+/// A saved account whose refresh token ran out at `ended`, last seen nearly unused.
+fn add_dead(f: &Fake, email: &str, ended: i64) {
+    let usage = json!({"at": NOW - 40 * 86_400, "five_hour": {"pct": 0.0, "resets_at": null},
+                       "seven_day": {"pct": 1.0, "resets_at": null}});
+    f.add_saved(email, "t-dead", EXPIRED_MS, Some(usage));
+    let mut v: Value = serde_json::from_str(&f.saved.borrow()[email]).unwrap();
+    v["claudeAiOauth"]["refreshTokenExpiresAt"] = json!(ended * 1000);
+    f.saved.borrow_mut().insert(email.to_owned(), v.to_string());
+}
+
+#[test]
+fn a_refusal_never_moves_to_an_expired_login() {
+    let f = Fake::signed_in("me@corp.example", "t-work");
+    f.usage("t-work", api(0.0, 100.0));
+    add_dead(&f, "dead@old.example", NOW - 1);
+    f.add_saved("me@home.example", "t-me", LATER_MS, None);
+    f.usage("t-me", api(3.0, 90.0));
+    assert!(matches!(
+        f.sw().active(true).unwrap(),
+        ActiveOutcome::Switched { to, .. } if to == "me@home.example"
+    ));
+    assert_eq!(f.active_token(), "t-me");
+}
+
+#[test]
+fn all_refused_leaves_expired_logins_out_and_names_them() {
+    let f = Fake::signed_in("me@corp.example", "t-work");
+    f.usage("t-work", api(0.0, 100.0));
+    add_dead(&f, "dead@old.example", NOW - 1);
+    f.mark("dead@old.example", NOW + 5); // frees first, but cannot be used
+    f.add_saved("me@home.example", "t-me", LATER_MS, None);
+    f.mark("me@home.example", NOW + 600);
+    let err = f.sw().active(true).unwrap_err();
+    assert_eq!(
+        err,
+        SwError::AllLimited {
+            next: "home.example".into(),
+            free_in: "in 10m".into(),
+            expired: vec!["old.example".into()],
+        }
+    );
+    assert!(err.to_string().contains("needs a /login: old.example"));
+    assert_eq!(f.active_token(), "t-work", "nothing switched");
+}
+
+#[test]
+fn a_switch_by_hand_to_an_expired_login_is_refused() {
+    let f = Fake::signed_in("me@home.example", "t-me");
+    add_dead(&f, "dead@old.example", NOW);
+    let expected = SwError::LoginExpired("old.example".into());
+    assert_eq!(f.sw().switch(None).unwrap_err(), expected);
+    assert_eq!(f.sw().switch(Some("dead")).unwrap_err(), expected);
+    assert!(!expected.is_transient());
+    assert_eq!(f.active_token(), "t-me", "nothing switched");
+    assert_eq!(f.writes_under_lock.get() + f.writes_without_lock.get(), 0);
+    // A second earlier the login still renews itself.
+    assert_eq!(
+        f.sw_at(NOW - 1).switch(None).unwrap().to,
+        "dead@old.example"
+    );
+}
+
+#[test]
+fn accounts_that_share_a_domain_show_their_whole_email() {
+    let f = Fake::signed_in("me@home.example", "t-me");
+    f.add_saved("me@home.example", "t-me", LATER_MS, None);
+    f.add_saved("b@mail.example", "t-b", LATER_MS, None);
+    f.add_saved("bb@mail.example", "t-bb", LATER_MS, None);
+    assert_eq!(f.sw().name_of("me@home.example"), "home.example");
+    assert_eq!(
+        f.sw().switch(None).unwrap_err(),
+        SwError::Ambiguous(vec!["b@mail.example".into(), "bb@mail.example".into()])
+    );
+    // The whole email is exact, although "bb@mail.example" contains it.
+    assert_eq!(
+        f.sw().switch(Some("B@mail.example")).unwrap().to,
+        "b@mail.example"
     );
 }

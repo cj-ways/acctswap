@@ -4,7 +4,8 @@
 //! So a reading only ranks accounts. What makes sw treat an account as used up is a refusal: the
 //! rate-limit hook reports that a request was turned away, and sw then skips that account until
 //! [`limit_ends`]. sw never switches to an account it saw refused, so it cannot bounce between two
-//! accounts that are both turned away.
+//! accounts that are both turned away. Nor does it switch to an account whose saved login has
+//! expired: every open session would need a /login.
 
 use crate::usage::{Usage, Window};
 
@@ -17,6 +18,9 @@ pub struct Candidate<'a> {
     pub usage: Option<Usage>,
     /// Until when sw skips it, after a request to it was refused (Unix seconds).
     pub limited_until: Option<i64>,
+    /// Its saved login can no longer renew itself, so sw never switches to it. Says nothing about
+    /// the active account, which is not switched to.
+    pub login_expired: bool,
 }
 
 impl Candidate<'_> {
@@ -35,7 +39,7 @@ pub enum Decision<'a> {
     Stay,
     /// Move to this account.
     SwitchTo(&'a str),
-    /// The active account was refused and so was every other one.
+    /// The active account was refused, and every other one was refused or has an expired login.
     NoneLeft,
 }
 
@@ -50,10 +54,10 @@ pub const FULL_SCORE: f64 = 100.0;
 pub const LIMIT_FALLBACK_SECS: i64 = 30 * 60;
 
 /// Rank of an account (lower is better): its weekly percent while it has room, [`FULL_SCORE`]
-/// when it reads full. None while a refusal holds.
+/// when it reads full. None while a refusal holds, and when its login has expired.
 #[must_use]
 pub fn score(c: &Candidate<'_>, now: i64) -> Option<f64> {
-    if c.is_limited(now) {
+    if c.login_expired || c.is_limited(now) {
         return None;
     }
     Some(match c.usage {
@@ -88,7 +92,8 @@ pub fn only_a_model_limit(usage: Option<Usage>, now: i64) -> bool {
 
 /// Stay while the active account was not refused and has room (or its usage is unknown).
 /// When it was refused, take the best-ranked account that was not (the first one on a tie), or
-/// report that none is left. When it only reads full, move only to an account with room.
+/// report that none is left. When it only reads full, move only to an account with room. Never
+/// move to an account whose login has expired.
 #[must_use]
 pub fn choose<'a>(current: &Candidate<'_>, others: &[Candidate<'a>], now: i64) -> Decision<'a> {
     let refused = current.is_limited(now);
@@ -137,6 +142,14 @@ mod tests {
             id,
             usage,
             limited_until: None,
+            login_expired: false,
+        }
+    }
+
+    fn expired(id: &str, usage: Option<Usage>) -> Candidate<'_> {
+        Candidate {
+            login_expired: true,
+            ..c(id, usage)
         }
     }
 
@@ -249,6 +262,23 @@ mod tests {
     }
 
     #[test]
+    fn an_account_with_an_expired_login_is_never_a_target() {
+        // Unused for a month, its windows have all reset: it would rank best.
+        let dead = expired("dead", Some(u(0.0, 0.0)));
+        assert_eq!(score(&dead, NOW), None);
+        let me = refused("me", Some(u(0.0, 100.0)));
+        assert_eq!(
+            choose(&me, &[dead, c("b", Some(u(0.0, 100.0)))], NOW),
+            Decision::SwitchTo("b")
+        );
+        assert_eq!(choose(&me, &[dead], NOW), Decision::NoneLeft);
+        assert_eq!(
+            choose(&c("me", Some(u(0.0, 100.0))), &[dead], NOW),
+            Decision::Stay
+        );
+    }
+
+    #[test]
     fn a_refusal_ends_at_its_time() {
         let mut me = refused("me", Some(u(0.0, 0.0)));
         me.limited_until = Some(NOW);
@@ -324,6 +354,7 @@ mod proofs {
             id,
             usage: if kani::any() { Some(any_usage()) } else { None },
             limited_until: kani::any(),
+            login_expired: kani::any(),
         }
     }
 
@@ -338,7 +369,8 @@ mod proofs {
         assert_eq!(choose(&current, &others, now), Decision::Stay);
     }
 
-    /// A switch only ever goes to an account that was not refused, and to the best-ranked one.
+    /// A switch only ever goes to an account that was not refused and whose login has not
+    /// expired, and to the best-ranked one.
     /// Away from an account that was not refused, it goes only to an account with room.
     #[kani::proof]
     fn only_switches_to_the_best_account_not_refused() {
@@ -350,7 +382,9 @@ mod proofs {
                 .iter()
                 .find(|c| c.id == id)
                 .expect("chosen is a candidate");
-            let s = score(chosen, now).expect("chosen account was not refused");
+            assert!(!chosen.login_expired, "never to an expired login");
+            assert!(!chosen.is_limited(now), "never to a refused account");
+            let s = score(chosen, now).expect("chosen account has a rank");
             for c in &others {
                 if let Some(o) = score(c, now) {
                     assert!(s <= o, "no other candidate ranks better");
@@ -362,21 +396,26 @@ mod proofs {
         }
     }
 
-    /// A refused account is always left when some other account was not refused.
+    /// A refused account is always left when some other account was not refused and its login
+    /// has not expired.
     #[kani::proof]
     fn a_refused_account_is_left_when_another_is_free() {
         let now: i64 = kani::any();
         let current = any_candidate("me");
         kani::assume(current.is_limited(now));
         let others = [any_candidate("a"), any_candidate("b")];
-        kani::assume(others.iter().any(|c| !c.is_limited(now)));
+        kani::assume(
+            others
+                .iter()
+                .any(|c| !c.is_limited(now) && !c.login_expired),
+        );
         assert!(matches!(
             choose(&current, &others, now),
             Decision::SwitchTo(_)
         ));
     }
 
-    /// "Every account was refused" is only said when it is true.
+    /// "No account is left" is only said when every account was refused or has an expired login.
     #[kani::proof]
     fn none_left_is_only_said_when_true() {
         let now: i64 = kani::any();
@@ -385,7 +424,7 @@ mod proofs {
         if choose(&current, &others, now) == Decision::NoneLeft {
             assert!(current.is_limited(now));
             for c in &others {
-                assert!(c.is_limited(now));
+                assert!(c.is_limited(now) || c.login_expired);
             }
         }
     }

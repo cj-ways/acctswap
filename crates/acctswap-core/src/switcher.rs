@@ -19,7 +19,8 @@ use serde_json::{Value, json};
 
 use crate::decision::{Candidate, Decision, choose, limit_ends, only_a_model_limit};
 use crate::login::{
-    OAUTH_KEY, access_expires, active_email, apply_profile, merge_oauth, refresh_days_left,
+    OAUTH_KEY, access_expires, active_email, apply_profile, login_expired, merge_oauth,
+    refresh_days_left,
 };
 use crate::ports::{AccountApi, ApiCall, ConfigFile, CredentialStore, NamesStore, SwapLock};
 use crate::time::until;
@@ -97,12 +98,16 @@ pub enum SwError {
     },
     /// More than one saved account matches; holds their names.
     Ambiguous(Vec<String>),
-    /// Every saved account was refused, and none has freed up yet.
+    /// The saved login of the account asked for (its name) can no longer renew itself.
+    LoginExpired(String),
+    /// Every account sw can switch to was refused, and none has freed up yet.
     AllLimited {
         /// Name of the account that frees up first.
         next: String,
         /// When, e.g. "in 23h 14m".
         free_in: String,
+        /// Names of the accounts left out because their saved login has expired.
+        expired: Vec<String>,
     },
     /// A port failed; holds its reason.
     Port(String),
@@ -142,13 +147,28 @@ impl fmt::Display for SwError {
             }
             SwError::Ambiguous(names) => write!(
                 f,
-                "more than one match: {}; use its short name",
+                "more than one match: {}; use its short name or its whole email",
                 names.join(", ")
             ),
-            SwError::AllLimited { next, free_in } => write!(
+            SwError::LoginExpired(name) => write!(
                 f,
-                "every saved account has hit its limit; the first to free up is {next}, {free_in}"
+                "the saved login of {name} has expired, so switching to it would log every session out; nothing was switched. /login to it in Claude Code, then run: sw save"
             ),
+            SwError::AllLimited {
+                next,
+                free_in,
+                expired,
+            } => {
+                let who = if expired.is_empty() {
+                    "every saved account has hit its limit".to_owned()
+                } else {
+                    format!(
+                        "every account with a working login has hit its limit (login expired, needs a /login: {})",
+                        expired.join(", ")
+                    )
+                };
+                write!(f, "{who}; the first to free up is {next}, {free_in}")
+            }
             SwError::Port(e) => write!(f, "{e}"),
         }
     }
@@ -404,6 +424,9 @@ impl Switcher<'_> {
         let target_saved = self.saved(target)?.ok_or_else(|| SwError::NoOtherAccount {
             hint: Some(target.into()),
         })?;
+        if login_expired(&target_saved.oauth, self.now) {
+            return Err(SwError::LoginExpired(self.name_of(target)));
+        }
         let _held = self.swap_lock.hold()?;
         let now = self.read_signed_in()?;
         if now.as_ref() != checked {
@@ -445,14 +468,26 @@ impl Switcher<'_> {
         Ok((snap.email, is_new))
     }
 
-    /// Short name of an account, or its email's domain when it has none.
+    /// Short name of an account. Without one, its email's domain, or its whole email when another
+    /// saved account has the same domain.
     #[must_use]
     pub fn name_of(&self, email: &str) -> String {
         let names = self.names.load().unwrap_or_default();
-        names.iter().find(|(_, e)| e.as_str() == email).map_or_else(
-            || email.rsplit('@').next().unwrap_or(email).to_owned(),
-            |(n, _)| n.clone(),
-        )
+        if let Some((name, _)) = names.iter().find(|(_, e)| e.as_str() == email) {
+            return name.clone();
+        }
+        let domain = |e: &str| e.rsplit('@').next().unwrap_or(e).to_owned();
+        let shared = self
+            .store
+            .list_saved()
+            .unwrap_or_default()
+            .iter()
+            .any(|e| e != email && domain(e) == domain(email));
+        if shared {
+            email.to_owned()
+        } else {
+            domain(email)
+        }
     }
 
     fn resolve(&self, hint: &str, candidates: &[String]) -> SwResult<Vec<String>> {
@@ -462,6 +497,10 @@ impl Switcher<'_> {
             .get(hint)
             .filter(|e| candidates.contains(e))
         {
+            return Ok(vec![email.clone()]);
+        }
+        // A whole email is meant exactly, even when it is also part of a longer one.
+        if let Some(email) = candidates.iter().find(|e| e.eq_ignore_ascii_case(hint)) {
             return Ok(vec![email.clone()]);
         }
         let h = hint.to_lowercase();
@@ -476,6 +515,7 @@ impl Switcher<'_> {
     ///
     /// # Errors
     /// [`SwError::NoOtherAccount`] or [`SwError::Ambiguous`] when the target is not clear;
+    /// [`SwError::LoginExpired`] when its saved login no longer works;
     /// [`SwError::LoginInProgress`] or [`SwError::Changed`] (retry); [`SwError::Port`].
     pub fn switch(&self, hint: Option<&str>) -> SwResult<Switched> {
         self.prefetch(&[])?;
@@ -599,6 +639,7 @@ impl Switcher<'_> {
             id: &snap.email,
             usage: here.usage,
             limited_until: new_limit.or_else(|| here_saved.and_then(|s| s.limited_until)),
+            login_expired: false, // it is in use, not a target
         };
         let candidates: Vec<Candidate<'_>> = known
             .iter()
@@ -606,6 +647,7 @@ impl Switcher<'_> {
                 id,
                 usage: r.usage,
                 limited_until: s.limited_until,
+                login_expired: login_expired(&s.oauth, self.now),
             })
             .collect();
         match choose(&current, &candidates, self.now) {
@@ -618,8 +660,11 @@ impl Switcher<'_> {
             }
             Decision::NoneLeft => {
                 self.save(&snap, here.usage, new_limit, None)?;
-                // Every account here was refused, so each has a time; the active one starts.
-                let (next, at) = candidates.iter().fold(
+                // Every account with a working login was refused, so each has a time; the active
+                // one starts.
+                let (dead, usable): (Vec<&Candidate<'_>>, Vec<&Candidate<'_>>) =
+                    candidates.iter().partition(|c| c.login_expired);
+                let (next, at) = usable.iter().fold(
                     (current.id, current.limited_until.unwrap_or(self.now)),
                     |best, c| match c.limited_until {
                         Some(t) if t < best.1 => (c.id, t),
@@ -629,6 +674,7 @@ impl Switcher<'_> {
                 Err(SwError::AllLimited {
                     next: self.name_of(next),
                     free_in: until(at, self.now),
+                    expired: dead.iter().map(|c| self.name_of(c.id)).collect(),
                 })
             }
             Decision::SwitchTo(to) => {

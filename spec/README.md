@@ -17,4 +17,4 @@ Each protection is a constant, so one model shows both that the design holds and
 
 Run: `spec/check.sh [path/to/tla2tools.jar]` (needs Java 11+; TLA+ tools v1.7.4, sha256 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`). It prints `ok` per configuration when the result matches, and exits non-zero otherwise.
 
-Assumptions the model makes about Claude Code, from how it behaves rather than from documentation: it renews tokens under the lock path `~/.claude/.oauth_refresh.lock` and does not renew while that path exists; a renewal makes the previous tokens stop working; `/login` writes the tokens before the email.
+Assumptions the model makes about Claude Code, from how it behaves rather than from documentation: it renews tokens under the lock path `~/.claude/.oauth_refresh.lock` and does not renew while that path exists; a renewal makes the previous tokens stop working; `/login` writes the tokens before the email. sw removes a renewal lock left over from a crash (over 10 minutes old and untouched during a 10-second wait); the model assumes no renewal is still running behind such a lock.
