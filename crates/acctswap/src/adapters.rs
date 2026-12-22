@@ -8,7 +8,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use acctswap_core::ports::{
     AccountApi, ApiCall, ConfigFile, CredentialStore, NamesStore, PortResult, SwapLock,
@@ -121,9 +121,24 @@ fn keychain_service(custom_dir: Option<&std::ffi::OsStr>) -> PortResult<String> 
     }
 }
 
+/// The file `path` leads to: `path` itself, or the end of its links, which need not exist yet.
+fn follow_links(path: &Path) -> PortResult<PathBuf> {
+    let mut at = path.to_owned();
+    for _ in 0..40 {
+        let Ok(target) = fs::read_link(&at) else {
+            return Ok(at); // not a link
+        };
+        // A relative target counts from the link's folder; an absolute one replaces it.
+        at = at.parent().unwrap_or(Path::new("")).join(target);
+    }
+    Err(format!("{} is a loop of links", path.display()))
+}
+
 /// Writes through a temporary file and a rename, so a crash never leaves half a file.
-/// On Unix the file is readable by its owner only.
+/// A link stays a link: the file it leads to is replaced (settings.json is often a link into a
+/// dotfiles folder). On Unix the file is readable by its owner only.
 pub fn write_atomic(path: &Path, data: &[u8]) -> PortResult<()> {
+    let path = &follow_links(path)?;
     let dir = path
         .parent()
         .ok_or_else(|| format!("no parent folder for {}", path.display()))?;
@@ -489,7 +504,9 @@ impl AccountApi for CurlApi {
 /// Takes `~/.claude/.oauth_refresh.lock`, the path Claude Code locks while it renews tokens.
 /// Creating it fails while Claude Code holds it (whether Claude Code made a file or a folder
 /// there), and Claude Code waits while sw holds it. sw holds it for a few Keychain or file writes,
-/// well under a second, and never removes a lock it did not create.
+/// well under a second. It clears a lock it did not create only when that one is left over from
+/// a crash: older than [`LEFTOVER_LOCK_AGE`], and untouched while sw waited [`LOCK_WAIT`] for it
+/// (a renewal that was asleep with the machine gets that long to finish).
 pub struct RenewalLock {
     path: PathBuf,
 }
@@ -502,6 +519,39 @@ impl RenewalLock {
     }
 }
 
+/// How long sw waits for a renewal to finish.
+const LOCK_WAIT: Duration = Duration::from_secs(10);
+
+/// A renewal is one short request, so a lock this old belongs to a program that is gone.
+const LEFTOVER_LOCK_AGE: Duration = Duration::from_secs(10 * 60);
+
+/// When the lock was last touched.
+fn touched(lock: &Path) -> Option<SystemTime> {
+    fs::symlink_metadata(lock).ok()?.modified().ok()
+}
+
+/// Clears the lock when it is left over from a crash; `seen` is its time when the wait began.
+/// It is renamed first, which frees the path in one step also when the folder has a file in it
+/// (Claude Code 2.1.354 fixed the sign-in failing on such a leftover). What is in it is kept.
+fn clear_leftover(lock: &Path, seen: Option<SystemTime>, now: SystemTime) -> bool {
+    let Some(time) = seen else { return false };
+    let old = now
+        .duration_since(time)
+        .is_ok_and(|age| age > LEFTOVER_LOCK_AGE);
+    if !old || touched(lock) != seen {
+        return false;
+    }
+    let secs = now
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let aside = lock.with_file_name(format!(".oauth_refresh.lock.sw-old-{secs}"));
+    if fs::rename(lock, &aside).is_err() {
+        return false;
+    }
+    let _ = fs::remove_dir(&aside).or_else(|_| fs::remove_file(&aside));
+    true
+}
+
 struct RenewalGuard(PathBuf);
 
 impl Drop for RenewalGuard {
@@ -512,7 +562,8 @@ impl Drop for RenewalGuard {
 
 impl SwapLock for RenewalLock {
     fn hold(&self) -> PortResult<Box<dyn std::any::Any>> {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + LOCK_WAIT;
+        let seen = touched(&self.path);
         loop {
             match fs::create_dir(&self.path) {
                 Ok(()) => return Ok(Box::new(RenewalGuard(self.path.clone()))),
@@ -523,6 +574,9 @@ impl SwapLock for RenewalLock {
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if clear_leftover(&self.path, seen, SystemTime::now()) {
+                        continue;
+                    }
                     return Err(format!(
                         "Claude Code has been renewing its login for 10 s ({} exists); try again in a moment",
                         self.path.display()
@@ -580,6 +634,68 @@ pub fn lock(sw_dir: &Path) -> PortResult<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_lock_left_over_from_a_crash_is_removed() {
+        let dir = std::env::temp_dir().join(format!("sw-left-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let lock = dir.join(".oauth_refresh.lock");
+        for is_folder in [true, false] {
+            if is_folder {
+                fs::create_dir(&lock).unwrap();
+            } else {
+                fs::write(&lock, "").unwrap();
+            }
+            let seen = touched(&lock);
+            let time = seen.unwrap();
+            let later = time + LEFTOVER_LOCK_AGE + Duration::from_secs(1);
+            assert!(!clear_leftover(&lock, None, later), "it was not there");
+            assert!(!clear_leftover(&lock, seen, time + LEFTOVER_LOCK_AGE));
+            assert!(
+                !clear_leftover(&lock, seen, time - Duration::from_secs(1)),
+                "a time in the future says nothing"
+            );
+            let other = Some(time - Duration::from_secs(1));
+            assert!(
+                !clear_leftover(&lock, other, later),
+                "touched during the wait: in use"
+            );
+            assert!(lock.exists());
+            assert!(clear_leftover(&lock, seen, later));
+            assert!(!lock.exists());
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0, "nothing is left");
+        fs::create_dir(&lock).unwrap();
+        fs::write(lock.join("x"), "").unwrap();
+        let seen = touched(&lock);
+        let later = seen.unwrap() + LEFTOVER_LOCK_AGE * 2;
+        assert!(clear_leftover(&lock, seen, later), "also with a file in it");
+        assert!(!lock.exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writing_keeps_links() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("sw-link-{}", std::process::id()));
+        fs::create_dir_all(dir.join("dotfiles")).unwrap();
+        let link = dir.join("settings.json");
+        // A link to a link to a file that does not exist yet, by relative paths.
+        symlink("dotfiles/a.json", &link).unwrap();
+        symlink("b.json", dir.join("dotfiles/a.json")).unwrap();
+        for text in ["one", "two"] {
+            write_atomic(&link, text.as_bytes()).unwrap();
+            assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+            assert_eq!(
+                fs::read_to_string(dir.join("dotfiles/b.json")).unwrap(),
+                text
+            );
+        }
+        symlink("loop", dir.join("loop")).unwrap();
+        assert!(write_atomic(&dir.join("loop"), b"x").is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn finds_saved_accounts_in_a_keychain_dump() {
