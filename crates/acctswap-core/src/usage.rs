@@ -246,7 +246,7 @@ mod tests {
             pct: 42.0,
             reset: None,
         };
-        assert_eq!(unknown.pct_at(NOW), 42.0);
+        assert!((unknown.pct_at(NOW) - 42.0).abs() < f64::EPSILON);
     }
 
     #[test]

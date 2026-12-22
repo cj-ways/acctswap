@@ -23,6 +23,8 @@ A Rust command-line tool that switches the Claude account every Claude Code sess
 |---|---|
 | `crates/acctswap-core/` | The rules: no file, Keychain or network access. Ports, the account decision, the switch protocol, Kani proofs, scenario tests with fakes |
 | `crates/acctswap/` | The `acctswap` binary: Keychain, file and curl adapters, the rate-limit hook, the commands |
+| `scripts/setup-tools.sh` | Installs every tool the checks need, once per machine (also a fresh cloud session) |
+| `scripts/check.sh` | Runs the checks CI runs and prints one line for each; `--all` adds mutation testing and the proofs |
 | `scripts/update-tap.sh` | Writes the Homebrew formula for a release into the tap, from its `SHA256SUMS` |
 | `scripts/npm-package.mjs` | Writes and packs the `@cj-ways/acctswap` npm package of a release from its archives: the programs of all six systems in `native/<os>-<cpu>/` (1.7 MB) |
 | `npm/acctswap.js` | The launcher in the npm package: runs the program for the system it is on |
@@ -34,6 +36,7 @@ A Rust command-line tool that switches the Claude account every Claude Code sess
 | `private/` | Personal notes, out of git: the publishing research (`private/publishing.md`) and a backup of the old claude-sw history |
 
 ## Run, check, deploy
+- **All checks in one go:** `scripts/check.sh`, and `scripts/check.sh --all` before a release (about 10 minutes). Install the tools once with `scripts/setup-tools.sh`. One by one:
 - `cargo build`, `cargo test`, `cargo clippy --all-targets`, `cargo fmt --all --check`: run them before saying a code task is done.
 - Core coverage must stay at 100%: `cargo llvm-cov -p acctswap-core --fail-under-lines 100 --fail-under-functions 100 --fail-under-regions 100`.
 - Mutation testing must miss nothing: `cargo mutants -p acctswap-core` (scope with `-f <file>` while iterating).
